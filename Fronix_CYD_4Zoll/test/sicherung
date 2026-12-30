@@ -1,0 +1,250 @@
+#include <Arduino.h>
+#include <LovyanGFX.hpp>
+
+// =====================================================================
+// DISPLAY-KONFIGURATION FÜR 4.0" CYD (320x480, ST7796S SPI)
+// =====================================================================
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ILI9488 _panel_instance; // <-- von Panel_ST7796 auf Panel_ILI9488 geändert!
+  lgfx::Bus_SPI       _bus_instance;
+  lgfx::Light_PWM     _light_instance;
+
+public:
+  LGFX(void) {
+    { // SPI-Bus Konfiguration für 3.5" & 4.0" CYD
+      auto cfg = _bus_instance.config();
+      cfg.spi_host    = HSPI_HOST; // Bei 4.0" CYD oft HSPI statt VSPI!
+      cfg.spi_mode    = 0;
+      cfg.freq_write  = 27000000;
+      cfg.freq_read   = 16000000;
+      cfg.spi_3wire   = false;
+      cfg.use_lock    = true;
+      cfg.dma_channel = SPI_DMA_CH_AUTO;
+      cfg.pin_sclk    = 14;
+      cfg.pin_mosi    = 13;
+      cfg.pin_miso    = 12;
+      cfg.pin_dc      = 2;
+      _bus_instance.config(cfg);
+      _panel_instance.setBus(&_bus_instance);
+    }
+
+    { // Panel-Konfiguration
+      auto cfg = _panel_instance.config();
+      cfg.pin_cs           = 15;
+      cfg.pin_rst          = 4;  // Reset auf GPIO 4 (falls nicht verbunden, schadet es nicht)
+      cfg.pin_busy         = -1;
+      cfg.panel_width      = 320;
+      cfg.panel_height     = 480;
+      cfg.offset_x         = 0;
+      cfg.offset_y         = 0;
+      cfg.offset_rotation  = 0;
+      cfg.dummy_read_pixel = 8;
+      cfg.dummy_read_bits  = 1;
+      cfg.readable         = true;
+      cfg.invert           = false;
+      cfg.rgb_order        = false;
+      cfg.dlen_16bit       = false;
+      cfg.bus_shared       = true;
+      _panel_instance.config(cfg);
+    }
+
+    { // Hintergrundbeleuchtung (Backlight)
+      auto cfg = _light_instance.config();
+      cfg.pin_bl      = 21; // Bei den meisten CYD-Modellen GPIO 21!
+      cfg.invert      = false;
+      cfg.freq        = 44100;
+      cfg.pwm_channel = 7;
+      _light_instance.config(cfg);
+      _panel_instance.setLight(&_light_instance);
+    }
+
+    setPanel(&_panel_instance);
+  }
+};
+
+
+LGFX tft;
+LGFX_Sprite sprite(&tft);
+
+// =====================================================================
+// SIMULIERTE MASCHINENDATEN (für die Vorschau)
+// =====================================================================
+float posZ = 0.00;
+float targetZ = -45.00;
+float posX = 0.00;
+float targetX = -2.50;
+float feed = 1.50;
+int rpm = 480;
+float spindleDeg = 0.0;
+bool gearOn = true;
+int xMode = 3; // 0=HR:Z, 1=HR:X, 2=Planzug, 3=Kegel, 4=Auto-Zyklus
+float hrStep = 0.10;
+
+unsigned long lastSimMillis = 0;
+unsigned long lastModeSwitch = 0;
+
+// =====================================================================
+// LAYOUT-ZEICHENROUTINE (480 x 320 Pixel)
+// =====================================================================
+void drawELSDashboard() {
+  sprite.fillSprite(TFT_BLACK);
+
+  // 1. KOPFZEILE (Y: 0..38)
+  sprite.fillRect(0, 0, 480, 38, tft.color565(20, 45, 90));
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setFont(&fonts::FreeSansBold12pt7b);
+  sprite.setCursor(12, 10);
+  sprite.print("FROHNIX ELS  2-ACHS");
+
+  if (gearOn) {
+    sprite.fillRoundRect(355, 5, 115, 28, 6, tft.color565(0, 160, 60));
+    sprite.setTextColor(TFT_WHITE);
+    sprite.setCursor(372, 10);
+    sprite.print("GEAR EIN");
+  } else {
+    sprite.fillRoundRect(355, 5, 115, 28, 6, tft.color565(180, 30, 30));
+    sprite.setTextColor(TFT_WHITE);
+    sprite.setCursor(370, 10);
+    sprite.print("GEAR AUS");
+  }
+
+  // 2. Z-ACHSE KACHEL (Y: 46..126)
+  sprite.drawRoundRect(8, 46, 464, 80, 8, tft.color565(0, 180, 220));
+  sprite.fillRoundRect(8, 46, 44, 80, 8, tft.color565(0, 130, 170));
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setFont(&fonts::FreeSansBold24pt7b);
+  sprite.setCursor(16, 68);
+  sprite.print("Z");
+
+  sprite.setFont(&fonts::FreeSansBold24pt7b);
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setTextDatum(MR_DATUM);
+  sprite.drawFloat(posZ, 2, 310, 86);
+
+  sprite.setTextDatum(TL_DATUM);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_YELLOW);
+  sprite.setCursor(330, 56);
+  sprite.print("ZIEL Z:");
+  sprite.setFont(&fonts::FreeSansBold12pt7b);
+  sprite.setCursor(330, 82);
+  sprite.printf("%.2f mm", targetZ);
+
+  // 3. X-ACHSE KACHEL (Y: 134..214)
+  sprite.drawRoundRect(8, 134, 464, 80, 8, tft.color565(220, 80, 200));
+  sprite.fillRoundRect(8, 134, 44, 80, 8, tft.color565(160, 40, 140));
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setFont(&fonts::FreeSansBold24pt7b);
+  sprite.setCursor(15, 156);
+  sprite.print("X");
+
+  sprite.setFont(&fonts::FreeSansBold24pt7b);
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setTextDatum(MR_DATUM);
+  sprite.drawFloat(posX, 2, 310, 174);
+
+  sprite.setTextDatum(TL_DATUM);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_YELLOW);
+  sprite.setCursor(330, 144);
+  sprite.print("ZIEL X:");
+  sprite.setFont(&fonts::FreeSansBold12pt7b);
+  sprite.setCursor(330, 170);
+  sprite.printf("%.2f mm", targetX);
+
+  // 4. UNTERE INFOBOXEN (Y: 222..312)
+  // Box Links: Vorschub / Steigung
+  sprite.drawRoundRect(8, 222, 152, 90, 8, TFT_DARKGREY);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_LIGHTGREY);
+  sprite.setCursor(18, 230);
+  sprite.print("VORSCHUB / G");
+  sprite.setFont(&fonts::FreeSansBold18pt7b);
+  sprite.setTextColor(TFT_GREENYELLOW);
+  sprite.setCursor(18, 260);
+  sprite.printf("%.2f", feed);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setCursor(105, 272);
+  sprite.print("mm/U");
+
+  // Box Mitte: Betriebsmodus & Handrad
+  sprite.drawRoundRect(168, 222, 168, 90, 8, TFT_DARKGREY);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_LIGHTGREY);
+  sprite.setCursor(178, 230);
+  sprite.print("MODUS / HR");
+
+  sprite.setFont(&fonts::FreeSansBold12pt7b);
+  sprite.setTextColor(TFT_CYAN);
+  sprite.setCursor(178, 255);
+  if (xMode == 0) sprite.print("HR: Z-Achse");
+  else if (xMode == 1) sprite.print("HR: X-Achse");
+  else if (xMode == 2) sprite.print("X: Planzug");
+  else if (xMode == 3) sprite.print("Kegeldrehen");
+  else if (xMode == 4) sprite.print("Auto-Zyklus");
+
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setCursor(178, 286);
+  sprite.printf("Schritt: %.2f mm", hrStep);
+
+  // Box Rechts: Spindeldrehzahl & Winkel
+  sprite.drawRoundRect(344, 222, 128, 90, 8, TFT_DARKGREY);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_LIGHTGREY);
+  sprite.setCursor(354, 230);
+  sprite.print("SPINDEL");
+  sprite.setFont(&fonts::FreeSansBold18pt7b);
+  sprite.setTextColor(TFT_ORANGE);
+  sprite.setCursor(354, 256);
+  sprite.printf("%d", rpm);
+  sprite.setFont(&fonts::FreeSans9pt7b);
+  sprite.setTextColor(TFT_WHITE);
+  sprite.setCursor(354, 288);
+  sprite.printf("UPM | %.0f deg", spindleDeg);
+
+  sprite.pushSprite(0, 0);
+}
+
+// =====================================================================
+// SETUP & LOOP
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+pinMode(21, OUTPUT); digitalWrite(21, HIGH);
+pinMode(27, OUTPUT); digitalWrite(27, HIGH);
+pinMode(32, OUTPUT); digitalWrite(32, HIGH);
+  tft.init();
+  tft.setRotation(1); // Querformat 480x320
+  tft.setBrightness(255);
+
+  sprite.setColorDepth(16);
+  sprite.createSprite(480, 320);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastSimMillis >= 50) {
+    lastSimMillis = now;
+
+    if (gearOn) {
+      posZ -= 0.12;
+      posX = posZ * 0.055;
+      if (posZ <= targetZ) {
+        posZ = 0.0;
+        posX = 0.0;
+      }
+    }
+
+    spindleDeg += 14.5;
+    if (spindleDeg >= 360.0) spindleDeg -= 360.0;
+
+    drawELSDashboard();
+  }
+
+  if (now - lastModeSwitch >= 4000) {
+    lastModeSwitch = now;
+    xMode = (xMode + 1) % 5;
+  }
+}
